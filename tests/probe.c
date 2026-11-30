@@ -322,7 +322,50 @@ int main(int argc, char **argv) {
         char m0[32];
         api->get_param(inst, "mode", m0, sizeof m0);
         ok = !strcmp(m, m0);
-        printf("v3 state keeps the mode    %s -> %s: %s\n", m0, m, ok ? "ok" : "FAIL");
+        /* v4 is flat: the remote UI's manager seeds from top-level values only */
+        ok = ok && !strstr(buf, "\"p\":") && strstr(buf, "\"jaw\":") && strstr(buf, "\"lyrics\":");
+        printf("v4 state is flat, keeps mode %s -> %s: %s\n", m0, m, ok ? "ok" : "FAIL");
+        if (!ok) failures++;
+        /* the Remote UI's snapshot: every value, then the lyrics to the end */
+        {
+            char rui[2048];
+            int rn = api->get_param(inst3, "chm_rui", rui, sizeof rui);
+            const char *ly = rn > 0 ? strstr(rui, ";lyrics=") : NULL;
+            char lyr[600];
+            api->get_param(inst3, "lyrics", lyr, sizeof lyr);
+            int rok = rn > 0 && strstr(rui, "jaw=") && strstr(rui, "position=") && ly && !strcmp(ly + 8, lyr);
+            printf("chm_rui snapshot           %d bytes: %s\n", rn, rok ? "ok" : "FAIL");
+            if (!rok) failures++;
+        }
+        /* a line over the host's 255-byte write, in parts; a part out of order drops the line */
+        {
+            char line[420] = "", part[300], got[600];
+            while (strlen(line) < 400) strcat(line, "a long line from the browser ");
+            line[400] = 0;
+            snprintf(part, sizeof part, "0:%.200s", line);
+            api->set_param(inst3, "lyrics_part", part);
+            snprintf(part, sizeof part, "1:%s", line + 200);
+            api->set_param(inst3, "lyrics_part", part);
+            snprintf(part, sizeof part, "%d", (int)strlen(line));
+            api->set_param(inst3, "lyrics_commit", part);
+            api->get_param(inst3, "lyrics", got, sizeof got);
+            int pok = !strcmp(got, line);
+            api->set_param(inst3, "lyrics_part", "0:dropped");
+            api->set_param(inst3, "lyrics_part", "2:skipped one");
+            api->set_param(inst3, "lyrics_commit", "20");
+            api->get_param(inst3, "lyrics", got, sizeof got);
+            pok = pok && !strcmp(got, line);
+            printf("lyrics in parts            %d bytes, out of order dropped: %s\n", (int)strlen(line), pok ? "ok" : "FAIL");
+            if (!pok) failures++;
+        }
+        /* v3 (nested under "p") still restores */
+        api->set_param(inst3, "state", "{\"v\":3,\"preset\":0,\"lyrics\":\"oh\",\"p\":{\"mode\":2,\"jaw\":0.6}}");
+        api->get_param(inst3, "mode", m, sizeof m);
+        api->get_param(inst3, "jaw", jaw, sizeof jaw);
+        char ly[64];
+        api->get_param(inst3, "lyrics", ly, sizeof ly);
+        ok = atoi(m) == 2 && fabs(atof(jaw) - 0.6) < 1e-3 && !strcmp(ly, "oh");
+        printf("v3 state restores          mode %s jaw %s lyrics %s: %s\n", m, jaw, ly, ok ? "ok" : "FAIL");
         if (!ok) failures++;
         api->destroy_instance(inst3);
     }

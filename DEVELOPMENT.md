@@ -10,10 +10,11 @@
 | `build/render_voice.py` | Every page of every mode through the host's own page renderer → `build/voicepng/sheet.png` |
 | `src/dsp/chimera_plugin.c` | Plugin API v2: the param mirror, presets/state, and the render thread with its rings |
 | `engine/crates/chimera-move/` | The performer (keys → spoken lines, sung syllables, vowels; the Vowel path and pressure), the output limiter, a C ABI |
+| `src/web_ui.src.html` | The Remote UI (schwung-manager's browser page for the slot); `gen.mjs` builds `src/web_ui.html` from it with the param table, pages, words and preset names embedded. See "Remote UI" below |
 | `src/canvas.src.js`, `src/mouth_keys.json` | The drawn pages (Line, Lyrics, the mouth); `gen.mjs` builds `src/canvas.js` from them. The mouth's keyframes were measured off a 3D head used only as a reference (`design/vowel-34/`); no model data ships |
 | `engine/crates/chimera/` | The CHIMERA engine, vendored from upstream at `engine/UPSTREAM_COMMIT`, with the Move port's changes (`engine/move-port.patch` is the light path's first two commits) |
 | `tools/cells.mjs` | Plans every mode's pages with the Move's own `param_pages` code and prints each cell's label and widget |
-| `tests/probe.c` | Loads `dsp.so` on the Move outside the host, plays every mode at real-time pace (Speak re-planned while it speaks), checks the live values (Position, the Vowel knob under pressure, the Line page's clock), velocity, state restores and the v1/v2 migrations, reports underruns |
+| `tests/probe.c` | Loads `dsp.so` on the Move outside the host, plays every mode at real-time pace (Speak re-planned while it speaks), checks the live values (Position, the Vowel knob under pressure, the Line page's clock), velocity, state restores (flat v4, nested v3) and the v1/v2 migrations, reports underruns |
 | `tests/device_check.py` | Loads the module into slot 0 of the live host through `schwung-testd` (refuses if slot 0 is in use or an overtake tool owns the pads) |
 
 `./scripts/test.sh` runs the performer's tests natively; `--engine` adds the whole engine suite,
@@ -122,3 +123,33 @@ when the transport jumps. A tempo outside 40-240 bpm is followed at half or doub
 - Singing lyrics to a built-in tune: the keys sing instead.
 - The app's visuals (the head cutaway, spectra).
 - Korean and Russian lyrics work in the engine, but the Move's keyboard types ASCII.
+
+## Remote UI
+
+`src/web_ui.html` draws every page from the table embedded at generation time (nothing waits on
+the manager to render) and talks through `schwung-remote-api.js`. What it depends on:
+
+- **`state` is flat (`"v":4`)**: the manager seeds a browser from `state`, keeping only top-level
+  strings and numbers. v3 nested the values under `"p"`; a manager taking the state fast path
+  once a declared key (`lyrics`) is present then sent no values at all. The lyrics go last so a
+  param key is always found before any text. v1-v3 states still restore.
+- **`chm_rui`** (read only, declared nowhere, named by `chm_view`'s `viz.extra_keys`): every
+  value as `key=value;`, then `lyrics=` and the text to the end. The host's change notices carry
+  only writes, so what the module moves itself (a pick moving the Mouth knobs, Position, the
+  Vowel knob under pressure) and lyrics longer than a notice reach the browser this way. A
+  manager with the extras pump reads it after every write to the slot and on a 500 ms heartbeat,
+  only while a browser is watching.
+- **A manager without that pump** (dbxhost's, as of 2026-11-30): the page opens its own socket
+  to the manager (same origin) and sends `get_hierarchy` with its component, which answers the
+  hierarchy, params and `state` without subscribing (30-340 ms, about five reads). `state`
+  therefore also carries `cursor` (Position) and `sweep_live` (the Vowel knob under pressure),
+  which a restore ignores. The iframe is not told its slot, so it asks every slot and takes the
+  one whose chain_params are Schimera's and whose values match its own. It reads 300 ms after a
+  write the module answers by moving knobs (Pick Vowel, Vowel, Fem, Child, a preset), and every
+  1.5 s in Sing and Vowel while the page is visible. It stops as soon as a `chm_rui` arrives.
+- **Long lyrics come in parts**: the manager carries a browser's write in 256 bytes (NUL
+  included) with no fallback for slot params, so a line over 255 bytes is sent as
+  `lyrics_part` = `"<n>:<text>"` (n = 0, 1, ...; part 0 starts a line) then `lyrics_commit` =
+  its length. Out of order or a wrong length drops the line.
+- The page folds typographic punctuation to ASCII and drops other non-ASCII before sending.
+

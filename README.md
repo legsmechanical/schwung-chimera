@@ -92,6 +92,23 @@ Speak and Sing share the same lyrics.
   into phrases.
 - A hyphen inside a word forces where its syllables split: `an-y-where`.
 
+## Remote UI
+
+Schwung Manager's Remote UI (`http://move.local:7700/remote-ui`, the track Schimera is on) shows
+a page of its own: every parameter of every page, shown for the current mode as on the Move, the
+preset browser, and a text box for the lyrics.
+
+- Type the lyrics on a computer or phone keyboard, then press **Send**: nothing reaches the Move
+  until you do, so you can edit freely while it plays. Sending makes Words **Custom**, as on the
+  Move. Lines up to 511 characters.
+- Curly quotes, dashes and accented letters are folded to plain ones (the pronouncing dictionary
+  reads plain English); anything else non-English is dropped.
+- Drag a knob up or down (Shift for fine steps), scroll on it, double-click it to reset, or click
+  its value to type one.
+- The page follows the Move: a knob turned there, a picked vowel moving the Mouth knobs,
+  Position while singing, and lyrics typed on the Move all show up. **Sync** reads everything
+  again.
+
 ## The voice
 
 On every mode's Play page, **Fem** and **Child** blend the body between male, female and child.

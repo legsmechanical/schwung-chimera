@@ -58,7 +58,7 @@
 #include "params_gen.h"
 
 #define EXPORT __attribute__((visibility("default")))
-#define BUILD_ID "chimera 0.6.1"
+#define BUILD_ID "chimera 0.7.0"
 
 /* ---- the Rust side (engine/crates/chimera-move) */
 typedef struct Handle Handle;
@@ -109,6 +109,9 @@ typedef struct {
     /* ---- callback side: the mirror get_param answers from */
     float val[CP_COUNT];
     char lyrics[LYR_MAX];
+    /* a lyric line over the host's 255-byte write, arriving in parts (see set_param) */
+    char lyr_in[LYR_MAX];
+    int lyr_in_len, lyr_in_next;
     int preset;
     int octave;
     int8_t note_map[128]; /* key pressed -> note sent (octave at press time) */
@@ -542,7 +545,12 @@ static void apply_preset(inst_t *in, int idx) {
     pick(in, CMD_PICK_VOWEL, (int)pr->vals[CP_VOWEL]);
 }
 
-/* ---- state: {"v":3,"preset":N,"lyrics":"...","p":{"key":value,...}} */
+/* ---- state: {"v":4,"preset":N,"key":value,...,"cursor":N,"sweep_live":x,"lyrics":"..."}
+ *
+ * FLAT, every value a top-level key: schwung-manager seeds a browser from "state", keeping only
+ * top-level strings and numbers. v3 nested the values under "p", and a manager that takes the
+ * state fast path once a declared key ("lyrics") is in it then sent the browser no values at
+ * all. The lyrics go last, so a param key is always found before any text. v1-v3 still restore. */
 
 static int put(char *buf, int len, int n, const char *fmt, ...) __attribute__((format(printf, 4, 5)));
 static int put(char *buf, int len, int n, const char *fmt, ...) {
@@ -567,17 +575,26 @@ static int put_json_str(char *buf, int len, int n, const char *s) {
     return put(buf, len, n, "\"");
 }
 
+static float pressure_now(inst_t *in);
+/* the Vowel knob as the Move shows it: where pad pressure has pushed it, in Vowel mode */
+static float sweep_now(inst_t *in) {
+    float s = in->val[CP_SWEEP];
+    if ((int)in->val[CP_MODE] == CP_MODE_VOWEL) s = clampf(s + in->val[CP_PRESS_AMT] * pressure_now(in), 0.0f, 1.0f);
+    return s;
+}
+
 static int build_state(inst_t *in, char *buf, int len) {
-    int n = put(buf, len, 0, "{\"v\":3,\"preset\":%d,\"lyrics\":", in->preset);
-    n = put_json_str(buf, len, n, in->lyrics);
-    n = put(buf, len, n, ",\"p\":{");
-    int first = 1;
+    int n = put(buf, len, 0, "{\"v\":4,\"preset\":%d", in->preset);
     for (int id = 0; id < CP_COUNT; ++id) {
         if (cp_params[id].type == CP_STRING || cp_params[id].trigger) continue;
-        n = put(buf, len, n, "%s\"%s\":%.6g", first ? "" : ",", cp_params[id].key, in->val[id]);
-        first = 0;
+        n = put(buf, len, n, ",\"%s\":%.6g", cp_params[id].key, in->val[id]);
     }
-    return put(buf, len, n, "}}");
+    /* live, for the Remote UI's own reads (never restored): where singing is, where pad pressure
+     * has pushed the Vowel knob */
+    n = put(buf, len, n, ",\"cursor\":%u,\"sweep_live\":%.4f", atomic_load_explicit(&in->cursor, memory_order_relaxed), sweep_now(in));
+    n = put(buf, len, n, ",\"lyrics\":");
+    n = put_json_str(buf, len, n, in->lyrics);
+    return put(buf, len, n, "}");
 }
 
 /* the value after "key": in json (NULL if absent) */
@@ -621,7 +638,7 @@ static void json_unescape(const char *p, char *out, int cap) {
 
 static void restore_state(inst_t *in, const char *json) {
     /* the mode's index by version. v1 (before 0.3.0): Sing, Vowel, Beatbox, the creatures;
-     * v2: Sing, Speak, Vowel, Beatbox, the creatures; v3 (CHIMERA Voice): Speak, Sing, Vowel.
+     * v2: Sing, Speak, Vowel, Beatbox, the creatures; v3 (CHIMERA Voice) and v4 (flat): Speak, Sing, Vowel.
      * Beatbox and the creatures are not in this module: those states come back singing. */
     static const int from_v1[] = {CP_MODE_SING, CP_MODE_VOWEL}, from_v2[] = {CP_MODE_SING, CP_MODE_SPEAK, CP_MODE_VOWEL};
     const char *ver = json_find(json, "v");
@@ -636,7 +653,8 @@ static void restore_state(inst_t *in, const char *json) {
         json_unescape(p + 1, out, LYR_MAX);
         set_lyrics_text(in, out);
     }
-    const char *obj = json_find(json, "p");
+    /* v4 is flat (its lyrics come after every value); v1-v3 nest the values under "p" */
+    const char *obj = version >= 4 ? json : json_find(json, "p");
     if (!obj) return;
     push_off(in, (cmd_t){CMD_ALL_OFF, 0, 0, 0});
     memset(in->note_map, -1, sizeof in->note_map);
@@ -781,6 +799,13 @@ static void on_midi(void *instance, const uint8_t *msg, int len, int source) {
     }
 }
 
+/* the player typed a line: it replaces the lyrics, and the words are now their own */
+static void type_lyrics(inst_t *in, const char *text) {
+    if (!strcmp(text, in->lyrics)) return;
+    set_lyrics_text(in, text);
+    if (in->val[CP_WORDS] != 0) store(in, CP_WORDS, 0);
+}
+
 static void set_param(void *instance, const char *key, const char *val) {
     inst_t *in = instance;
     if (!in || !key || !val) return;
@@ -798,11 +823,29 @@ static void set_param(void *instance, const char *key, const char *val) {
         in->octave = o < -4 ? -4 : o > 4 ? 4 : o;
         return;
     }
-    if (!strcmp(key, "lyrics")) {
-        if (!strcmp(val, in->lyrics)) return;
-        set_lyrics_text(in, val);
-        /* typed words are the player's own */
-        if (in->val[CP_WORDS] != 0) store(in, CP_WORDS, 0);
+    if (!strcmp(key, "lyrics")) return type_lyrics(in, val);
+    /* A line too long for one write (schwung-manager carries a browser's write in a 256-byte
+     * slot, NUL included): "lyrics_part" = "<n>:<text>", parts 0, 1, 2... in order (part 0
+     * starts a new line), then "lyrics_commit" = the line's length in bytes. A part out of
+     * order, or a length that does not match, drops the line: nothing half-typed is sung. */
+    if (!strcmp(key, "lyrics_part")) {
+        char *colon;
+        long part = strtol(val, &colon, 10);
+        if (*colon != ':' || part < 0) return;
+        if (part == 0) in->lyr_in_len = in->lyr_in_next = 0;
+        if (part != in->lyr_in_next) { in->lyr_in_next = -1; return; }
+        int add = (int)strlen(colon + 1);
+        if (in->lyr_in_len + add > LYR_MAX - 1) add = LYR_MAX - 1 - in->lyr_in_len;
+        memcpy(in->lyr_in + in->lyr_in_len, colon + 1, (size_t)add);
+        in->lyr_in_len += add;
+        in->lyr_in[in->lyr_in_len] = 0;
+        in->lyr_in_next++;
+        return;
+    }
+    if (!strcmp(key, "lyrics_commit")) {
+        int ok = in->lyr_in_next > 0 && atoi(val) == in->lyr_in_len;
+        in->lyr_in_next = -1;
+        if (ok) type_lyrics(in, in->lyr_in);
         return;
     }
     int id = find_param(key);
@@ -842,6 +885,25 @@ static int get_view(inst_t *in, char *buf, int len) {
     return outf(buf, len, "P|%ld|%s", el, in->view_cache + 2);
 }
 
+/* What the Remote UI cannot learn from the host's change notices: the values the module moves
+ * itself (a picked vowel moves the Mouth knobs; Position follows singing; pad pressure pushes the
+ * Vowel knob) and the lyrics, which can outgrow a notice. "key=value;" for every value, as the
+ * Move's own pages show it, then "lyrics=" and the text to the end. Read by schwung-manager as a
+ * viz extra key (declared on chm_view), after any write to this slot and on its heartbeat, only
+ * while a browser is watching. */
+static int get_rui(inst_t *in, char *buf, int len) {
+    int n = 0;
+    for (int id = 0; id < CP_COUNT; ++id) {
+        if (cp_params[id].type == CP_STRING || cp_params[id].trigger) continue;
+        const char *k = cp_params[id].key;
+        if (id == CP_POSITION) n = put(buf, len, n, "%s=%u;", k, atomic_load_explicit(&in->cursor, memory_order_relaxed));
+        else if (id == CP_SWEEP) n = put(buf, len, n, "%s=%.4f;", k, sweep_now(in)); else if (cp_params[id].type == CP_ENUM || cp_params[id].type == CP_INT) n = put(buf, len, n, "%s=%d;", k, (int)in->val[id]);
+        else n = put(buf, len, n, "%s=%.4f;", k, in->val[id]);
+    }
+    n = put(buf, len, n, "lyrics=%s", in->lyrics);
+    return n;
+}
+
 static int get_param(void *instance, const char *key, char *buf, int len) {
     inst_t *in = instance;
     if (!in || !key || !buf || len <= 0) return -1;
@@ -867,13 +929,10 @@ static int get_param(void *instance, const char *key, char *buf, int len) {
      * render thread, so they keep moving while the host skips a silent slot's render. */
     if (!strncmp(key, "position", 8) && (!key[8] || !strcmp(key + 8, ":effective") || !strcmp(key + 8, ":base")))
         return outf(buf, len, "%u", atomic_load_explicit(&in->cursor, memory_order_relaxed));
-    if (!strcmp(key, "sweep:effective")) {
-        float s = in->val[CP_SWEEP];
-        if ((int)in->val[CP_MODE] == CP_MODE_VOWEL) s = clampf(s + in->val[CP_PRESS_AMT] * pressure_now(in), 0.0f, 1.0f);
-        return outf(buf, len, "%.4f", s);
-    }
+    if (!strcmp(key, "sweep:effective")) return outf(buf, len, "%.4f", sweep_now(in));
     if (!strcmp(key, "sweep:base")) return outf(buf, len, "%.4f", in->val[CP_SWEEP]);
     if (!strcmp(key, "chm_view")) return get_view(in, buf, len);
+    if (!strcmp(key, "chm_rui")) return get_rui(in, buf, len);
     int id = find_param(key);
     if (id < 0) return -1;
     if (cp_params[id].type == CP_ENUM || cp_params[id].type == CP_INT) return outf(buf, len, "%d", (int)in->val[id]);
